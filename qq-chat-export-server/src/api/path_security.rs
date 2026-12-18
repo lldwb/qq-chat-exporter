@@ -8,12 +8,81 @@ fn has_unsafe_components(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
+/// Canonicalize an existing path, falling back to a lexical absolute path on Windows.
+///
+/// Some Windows/Rust combinations fail `std::fs::canonicalize` on paths that are reached
+/// through a mapped network drive (for example `A:\...` backed by an SMB share). Callers
+/// have already rejected relative paths and `.`/`..` components, so falling back keeps
+/// legitimate destinations usable instead of rejecting them as outside every root.
+fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = path.canonicalize() {
+        return Some(resolved);
+    }
+    #[cfg(windows)]
+    {
+        std::path::absolute(path).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_compare_key(path: &Path) -> String {
+    let raw = path.as_os_str().to_string_lossy();
+    let mut key = raw.into_owned();
+    if let Some(rest) = key.strip_prefix(r"\\?\UNC\") {
+        key = format!(r"\\{rest}");
+    } else if let Some(rest) = key.strip_prefix(r"\\?\") {
+        key = rest.to_string();
+    }
+    key = key.replace('/', r"\");
+    while key.len() > 3 && key.ends_with('\\') {
+        key.pop();
+    }
+    key.to_lowercase()
+}
+
+/// Check that `candidate` is equal to or below `root`.
+///
+/// The canonical `Path::starts_with` comparison is tried first. On Windows we also compare
+/// case-insensitive keys after normalizing verbatim prefixes, so a mapped drive canonicalized
+/// to `\\?\UNC\server\share\...` still matches roots written as `\\server\share\...` (and
+/// mixed drive-letter casing).
+fn is_within(candidate: &Path, root: &Path) -> bool {
+    if candidate.starts_with(root) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let candidate_key = windows_compare_key(candidate);
+        let root_key = windows_compare_key(root);
+        if candidate_key == root_key {
+            return true;
+        }
+        if root_key.is_empty() {
+            return false;
+        }
+        let prefix = if root_key.ends_with('\\') {
+            root_key
+        } else {
+            format!("{root_key}\\")
+        };
+        candidate_key.starts_with(&prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn resolve_for_creation(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_unsafe_components(path) {
         return None;
     }
     if path.exists() {
-        return path.canonicalize().ok();
+        return canonicalize_existing(path);
     }
 
     let mut cursor = path;
@@ -23,7 +92,7 @@ fn resolve_for_creation(path: &Path) -> Option<PathBuf> {
         cursor = cursor.parent()?;
     }
 
-    let mut resolved = cursor.canonicalize().ok()?;
+    let mut resolved = canonicalize_existing(cursor)?;
     for component in missing.into_iter().rev() {
         resolved.push(component);
     }
@@ -33,7 +102,7 @@ fn resolve_for_creation(path: &Path) -> Option<PathBuf> {
 fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots
         .iter()
-        .filter_map(|root| root.canonicalize().ok())
+        .filter_map(|root| canonicalize_existing(root))
         .collect()
 }
 
@@ -45,7 +114,7 @@ pub fn resolve_existing_within(path: &Path, roots: &[PathBuf]) -> Option<PathBuf
     let resolved = path.canonicalize().ok()?;
     canonical_roots(roots)
         .iter()
-        .any(|root| resolved.starts_with(root))
+        .any(|root| is_within(&resolved, root))
         .then_some(resolved)
 }
 
@@ -54,7 +123,7 @@ pub fn resolve_existing_descendant_within(path: &Path, roots: &[PathBuf]) -> Opt
     let resolved = resolve_existing_within(path, roots)?;
     canonical_roots(roots)
         .iter()
-        .any(|root| resolved != *root && resolved.starts_with(root))
+        .any(|root| resolved != *root && is_within(&resolved, root))
         .then_some(resolved)
 }
 
@@ -148,7 +217,7 @@ pub fn resolve_for_creation_within(path: &Path, roots: &[PathBuf]) -> Option<Pat
     roots
         .iter()
         .filter_map(|root| resolve_for_creation(root))
-        .any(|root| resolved.starts_with(root))
+        .any(|root| is_within(&resolved, &root))
         .then_some(resolved)
 }
 
@@ -381,5 +450,50 @@ mod tests {
         assert!(resolve_for_creation_within(&outside, std::slice::from_ref(&allowed)).is_none());
 
         std::fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mapped_drive_paths_match_unc_roots() {
+        let allowed = [
+            (
+                r"\\?\UNC\100.66.1.7\安然云\聊天记录\QQ\2026-12-17",
+                r"\\100.66.1.7\安然云\聊天记录\QQ\2026-12-17",
+            ),
+            (
+                r"\\?\UNC\100.66.1.7\安然云\聊天记录\QQ\2026-12-17",
+                r"\\?\UNC\100.66.1.7\安然云\聊天记录\qq\2026-12-17\",
+            ),
+            (
+                r"\\?\C:\Users\Test\Exports\chat.json",
+                r"c:\users\test\exports",
+            ),
+            (
+                r"\\?\C:\Exports\chat.json",
+                r"C:\Exports\\",
+            ),
+        ];
+        for (candidate, root) in allowed {
+            assert!(
+                is_within(Path::new(candidate), Path::new(root)),
+                "expected {candidate} to be within {root}"
+            );
+        }
+
+        let rejected = [
+            (
+                r"\\?\UNC\100.66.1.7\安然云\聊天记录\QQ2\chat.json",
+                r"\\100.66.1.7\安然云\聊天记录\QQ",
+            ),
+            (r"\\?\C:\Exports\secret.json", r"C:\Exports2"),
+            (r"\\server\share2\file", r"\\server\share"),
+            (r"C:\Exports2", r"C:\Exports"),
+        ];
+        for (candidate, root) in rejected {
+            assert!(
+                !is_within(Path::new(candidate), Path::new(root)),
+                "expected {candidate} to be outside {root}"
+            );
+        }
     }
 }

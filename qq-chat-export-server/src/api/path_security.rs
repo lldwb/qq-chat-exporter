@@ -8,6 +8,52 @@ fn has_unsafe_components(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
+/// Resolve a Windows drive-letter path through the per-user mapped network drive table.
+///
+/// An elevated process (for example QQ/NapCat started as administrator) cannot see drive
+/// letters mapped in the interactive, non-elevated logon session. The persisted mapping in
+/// `HKCU\Network\<letter>\RemotePath` is still readable, so translate `A:\...` to its UNC
+/// target (`\\server\share\...`) before any existence check or canonicalization.
+#[cfg(windows)]
+fn mapped_drive_target(path: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
+        _ => return None,
+    };
+    let network = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(format!(r"Network\{letter}"))
+        .ok()?;
+    let remote_path: String = network.get_value("RemotePath").ok()?;
+    if remote_path.trim().is_empty() {
+        return None;
+    }
+    let mut target = PathBuf::from(remote_path);
+    for component in components {
+        match component {
+            Component::Normal(part) => target.push(part),
+            Component::RootDir => {}
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(target)
+}
+
+#[cfg(not(windows))]
+fn mapped_drive_target(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Replace a mapped Windows drive prefix with its UNC target when a mapping exists.
+fn effective_path(path: &Path) -> PathBuf {
+    mapped_drive_target(path).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Canonicalize an existing path, falling back to a lexical absolute path on Windows.
 ///
 /// Some Windows/Rust combinations fail `std::fs::canonicalize` on paths that are reached
@@ -15,12 +61,13 @@ fn has_unsafe_components(path: &Path) -> bool {
 /// have already rejected relative paths and `.`/`..` components, so falling back keeps
 /// legitimate destinations usable instead of rejecting them as outside every root.
 fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
-    if let Ok(resolved) = path.canonicalize() {
+    let mapped = effective_path(path);
+    if let Ok(resolved) = mapped.canonicalize() {
         return Some(resolved);
     }
     #[cfg(windows)]
     {
-        std::path::absolute(path).ok()
+        std::path::absolute(&mapped).ok()
     }
     #[cfg(not(windows))]
     {
@@ -81,6 +128,8 @@ fn resolve_for_creation(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || has_unsafe_components(path) {
         return None;
     }
+    let mapped = effective_path(path);
+    let path = mapped.as_path();
     if path.exists() {
         return canonicalize_existing(path);
     }
@@ -111,7 +160,7 @@ pub fn resolve_existing_within(path: &Path, roots: &[PathBuf]) -> Option<PathBuf
     if !path.is_absolute() || has_unsafe_components(path) {
         return None;
     }
-    let resolved = path.canonicalize().ok()?;
+    let resolved = canonicalize_existing(path)?;
     canonical_roots(roots)
         .iter()
         .any(|root| is_within(&resolved, root))
